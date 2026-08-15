@@ -599,8 +599,10 @@ main(int argc, char **argv)
 	mbim_open(device);
 	if (!no_open)
 		mbim_send_open_msg();
-	else if (current_handler->request() < 0)
+	else if (current_handler->request() < 0) {
+		mbim_end();
 		return -1;
+	}
 
 	uloop_run();
 	uloop_done();

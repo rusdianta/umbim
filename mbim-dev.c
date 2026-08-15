@@ -17,6 +17,7 @@
 #include <sys/types.h>
 #include <sys/stat.h>
 
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <stdlib.h>
@@ -38,7 +39,9 @@ uint8_t proxy_control[16] = { 0x83, 0x8c, 0xf7, 0xfb, 0x8d, 0x0d, 0x4d, 0x7f, 0x
 
 size_t mbim_bufsize = 0;
 uint8_t *mbim_buffer = NULL;
-static struct uloop_fd mbim_fd;
+static struct uloop_fd mbim_fd = {
+	.fd = -1,
+};
 static uint32_t expected;
 int no_close;
 
@@ -74,12 +77,14 @@ mbim_send(void)
 	}
 
 	ret = write(mbim_fd.fd, mbim_buffer, le32toh(hdr->length));
-	if (!ret) {
+	if (ret <= 0) {
 		perror("writing data failed: ");
-	} else {
-		expected = le32toh(hdr->type) | 0x80000000;
-		uloop_timeout_set(&tout, 15000);
+		return -1;
 	}
+
+	expected = le32toh(hdr->type) | 0x80000000;
+	uloop_timeout_set(&tout, 15000);
+
 	return ret;
 }
 
@@ -91,11 +96,18 @@ mbim_recv(struct uloop_fd *u, unsigned int events)
 	struct command_done_message *msg = (struct command_done_message *) (hdr + 1);
 	int i;
 
-	if (cnt < 0)
+	if (cnt < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)
+			return;
+
+		perror("failed to read() data: ");
+		mbim_end();
 		return;
+	}
 
 	if (cnt < (ssize_t) sizeof(struct mbim_message_header)) {
-		perror("failed to read() data: ");
+		fprintf(stderr, "failed to read complete MBIM header\n");
+		mbim_end();
 		return;
 	}
 	if (verbose) {
@@ -152,7 +164,7 @@ mbim_open(const char *path)
 
 	mbim_fd.cb = mbim_recv;
 	mbim_fd.fd = open(path, O_RDWR);
-	if (mbim_fd.fd < 1) {
+	if (mbim_fd.fd < 0) {
 		perror("open failed: ");
 		exit(-1);
 	}
@@ -161,8 +173,31 @@ mbim_open(const char *path)
 		mbim_bufsize = max;
 	else
 		mbim_bufsize = 512;
+
 	mbim_buffer = malloc(mbim_bufsize);
-	uloop_fd_add(&mbim_fd, ULOOP_READ);
+	if (!mbim_buffer) {
+		perror("malloc failed: ");
+
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+		mbim_bufsize = 0;
+
+		exit(-1);
+	}
+
+	rc = uloop_fd_add(&mbim_fd, ULOOP_READ);
+	if (rc < 0) {
+		fprintf(stderr, "failed to register MBIM fd\n");
+
+		free(mbim_buffer);
+		mbim_buffer = NULL;
+		mbim_bufsize = 0;
+
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+
+		exit(-1);
+	}
 }
 
 #ifdef LIBQMI_MBIM_PROXY
@@ -181,33 +216,80 @@ mbim_send_proxy_msg(const char *path)
 void
 mbim_proxy_open(const char *path)
 {
-	struct sockaddr_un addr = { .sun_family = AF_UNIX, .sun_path = "\0mbim-proxy" };
+	struct sockaddr_un addr = {
+		.sun_family = AF_UNIX,
+		.sun_path = "\0mbim-proxy"
+	};
+	int rc;
 
 	mbim_fd.cb = mbim_recv;
 	mbim_fd.fd = socket(PF_UNIX, SOCK_STREAM, 0);
-	if (mbim_fd.fd < 1) {
+	if (mbim_fd.fd < 0) {
 		perror("socket failed: ");
 		exit(-1);
 	}
+
 	if (connect(mbim_fd.fd, (struct sockaddr *)&addr, 13)) {
 		perror("failed to connect to mbim-proxy: ");
+
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+
 		exit(-1);
 	}
-	mbim_bufsize = 512; // FIXME
+
+	mbim_bufsize = 512;
+
 	mbim_buffer = malloc(mbim_bufsize);
-	uloop_fd_add(&mbim_fd, ULOOP_READ);
+	if (!mbim_buffer) {
+		perror("malloc failed: ");
+
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+		mbim_bufsize = 0;
+
+		exit(-1);
+	}
+
+	rc = uloop_fd_add(&mbim_fd, ULOOP_READ);
+	if (rc < 0) {
+		fprintf(stderr, "failed to register MBIM proxy fd\n");
+
+		free(mbim_buffer);
+		mbim_buffer = NULL;
+		mbim_bufsize = 0;
+
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+
+		exit(-1);
+	}
+
 	no_close = 1;
-	mbim_send_proxy_msg(path);
+
+	if (mbim_send_proxy_msg(path) < 0)
+		mbim_end();
 }
 #endif
 
 void
 mbim_end(void)
 {
+	uloop_timeout_cancel(&tout);
+
+	if (mbim_fd.registered)
+		uloop_fd_delete(&mbim_fd);
+
 	if (mbim_buffer) {
 		free(mbim_buffer);
-		mbim_bufsize = 0;
 		mbim_buffer = NULL;
+		mbim_bufsize = 0;
 	}
+
+	if (mbim_fd.fd >= 0) {
+		close(mbim_fd.fd);
+		mbim_fd.fd = -1;
+	}
+
 	uloop_end();
 }
