@@ -170,6 +170,9 @@ mbim_process_message(void)
 	if (transaction != expected_transaction)
 		return;
 
+	if (type != expected && type != MBIM_MESSAGE_TYPE_FUNCTION_ERROR)
+		return;
+
 	if (type == expected)
 		uloop_timeout_cancel(&tout);
 
@@ -378,7 +381,13 @@ mbim_send_proxy_msg(const char *path)
 		(struct mbim_proxy_control_configuration_s *) mbim_setup_command_msg(proxy_control,
 			MBIM_MESSAGE_COMMAND_TYPE_SET, MBIM_CMD_PROXY_CONTROL_CONFIGURATION,
 			sizeof(struct mbim_proxy_control_configuration_s));
-	mbim_encode_string(&p->devicepath, (char *)path);
+
+	if (!p)
+		return -1;
+
+	if (mbim_encode_string(&p->devicepath, (char *)path) < 0)
+        return -1;
+
 	p->timeout = htole32(30); // FIXME: hard coded timeout
 	return mbim_send_command_msg();
 }
@@ -504,6 +513,8 @@ mbim_end(void)
 #ifdef LIBQMI_MBIM_PROXY
 	proxy_rx_len = 0;
 #endif
+
+	no_close = 0;
 
 	if (mbim_fd.registered)
 		uloop_fd_delete(&mbim_fd);
