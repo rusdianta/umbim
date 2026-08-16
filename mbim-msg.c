@@ -156,6 +156,9 @@ mbim_setup_command_msg(uint8_t *uuid, uint32_t type, uint32_t command_id, int le
 	cmd->command_type = htole32(type);
 	cmd->buffer_length = htole32(len);
 
+	if (sizeof(*cmd) + len > mbim_bufsize)
+		return NULL;
+
 	payload_offset = len;
 	payload_free = mbim_bufsize - (sizeof(*cmd) + len);
 	payload_len = 0;

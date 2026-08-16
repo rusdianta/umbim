@@ -56,7 +56,7 @@ uint8_t *mbim_buffer = NULL;
 static struct uloop_fd mbim_fd = {
 	.fd = -1,
 };
-static uint32_t expected;
+static uint32_t expected, expected_transaction;
 int no_close;
 
 static void mbim_msg_tout_cb(struct uloop_timeout *t)
@@ -125,6 +125,7 @@ mbim_send(void)
 	}
 
 	expected = le32toh(hdr->type) | 0x80000000;
+	expected_transaction = le32toh(hdr->transaction_id);
 	uloop_timeout_set(&tout, 15000);
 
 	return 0;
@@ -141,6 +142,8 @@ mbim_process_message(void)
 {
 	struct mbim_message_header *hdr = (struct mbim_message_header *) mbim_buffer;
 	struct command_done_message *msg = (struct command_done_message *) (hdr + 1);
+	uint32_t type = le32toh(hdr->type);
+	uint32_t transaction = le32toh(hdr->transaction_id);
 	size_t msg_len, payload_len;
 	int i;
 
@@ -159,18 +162,27 @@ mbim_process_message(void)
 			printf("%02x ", mbim_buffer[i]);
 
 		printf("\n");
-		printf("  header_type: %04X\n", le32toh(hdr->type));
+		printf("  header_type: %04X\n", type);
 		printf("  header_length: %04X\n", le32toh(hdr->length));
-		printf("  header_transaction: %04X\n", le32toh(hdr->transaction_id));
+		printf("  header_transaction: %04X\n", transaction);
 	}
 
-	if (le32toh(hdr->type) == expected)
+	if (transaction != expected_transaction)
+		return;
+
+	if (type == expected)
 		uloop_timeout_cancel(&tout);
 
-	switch(le32toh(hdr->type)) {
+	switch(type) {
 	case MBIM_MESSAGE_TYPE_OPEN_DONE:
 		if (msg_len < sizeof(struct mbim_open_done_message)) {
 			fprintf(stderr, "invalid MBIM OPEN_DONE message length\n");
+			mbim_end();
+			return;
+		}
+
+		if (le32toh(((struct mbim_open_done_message *)mbim_buffer)->status_code)) {
+			return_code = -le32toh(((struct mbim_open_done_message *)mbim_buffer)->status_code);
 			mbim_end();
 			return;
 		}
@@ -197,7 +209,7 @@ mbim_process_message(void)
 			printf("  command_id: %04X\n", le32toh(msg->command_id));
 			printf("  status_code: %04X\n", le32toh(msg->status_code));
 		}
-		if (msg->status_code && !msg->buffer_length)
+		if (le32toh(msg->status_code) && !le32toh(msg->buffer_length))
 			return_code = -le32toh(msg->status_code);
 #ifdef LIBQMI_MBIM_PROXY
 		else if (le32toh(msg->command_id) == MBIM_CMD_PROXY_CONTROL_CONFIGURATION && !memcmp(msg->service_id, proxy_control, sizeof(proxy_control)))
@@ -210,9 +222,21 @@ mbim_process_message(void)
 		mbim_send_close_msg();
 		break;
 	case MBIM_MESSAGE_TYPE_CLOSE_DONE:
+		if (msg_len < sizeof(struct mbim_message_header) + sizeof(struct mbim_close_done_message)) {
+			fprintf(stderr, "invalid MBIM CLOSE_DONE message length\n");
+			mbim_end();
+			return;
+		}
+
 		mbim_end();
 		break;
 	case MBIM_MESSAGE_TYPE_FUNCTION_ERROR:
+		if (msg_len < sizeof(struct mbim_message_header) + sizeof(struct mbim_error_message)) {
+			fprintf(stderr, "invalid MBIM FUNCTION_ERROR message length\n");
+			mbim_end();
+			return;
+		}
+
 		no_close = 0;
 		mbim_send_close_msg();
 		return_code = -1;
